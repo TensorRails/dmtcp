@@ -7,7 +7,8 @@
 // we record every eventfd and pipe end; on restart we recreate the ones that are
 // missing at the same fd numbers, with the same flags, counter and pipe bytes.
 // Listening Unix sockets bound to a path are kept the same way: cuInterpose
-// makes its control socket with raw syscalls, which DMTCP never sees.
+// makes its control socket with raw syscalls, which DMTCP never sees. So are
+// epolls: cuInterpose 0.4 watches its handle tickets with one.
 //
 // Some calls bypass libc with raw syscalls, where DMTCP's wrappers must not see them (its pipe() returns a
 // socketpair, its listen() takes a lock the checkpoint thread holds).
@@ -35,7 +36,7 @@
 #define MAXFD 512
 #define MAXWATCH 4096
 
-enum kind { NONE, EVENTFD, PIPE, LISTEN };
+enum kind { NONE, EVENTFD, PIPE, LISTEN, EPOLL };
 
 struct rec {
   enum kind kind;
@@ -48,6 +49,7 @@ struct rec {
   char *path;               // a listening Unix socket's path
   int type;                 // its socket type
   mode_t mode;              // and the path's permissions
+  int first;                // epoll: the lowest fd of the same open epoll
 };
 
 static struct rec recs[MAXFD];
@@ -82,6 +84,7 @@ static int fdinfo(int fd, int *flags, unsigned long long *count)
 
 static int nwatches, lostwatches;
 static void record_epoll(int epfd);
+static void pair_epolls(void);
 
 // A listening Unix socket's path, type and permissions, kept in case DMTCP does not restore it.
 static void record_unix(int fd, struct rec *r)
@@ -139,6 +142,10 @@ static void record(void)
       r->kind = PIPE;
     } else if (strcmp(target, "anon_inode:[eventpoll]") == 0) {
       record_epoll(fd);
+      r->kind = EPOLL;
+      r->first = fd;
+      fdinfo(fd, &r->flags, &r->count);
+      r->cloexec = (fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0;
       continue;
     } else if (strncmp(target, "socket:", 7) == 0) {
       // DMTCP sometimes misses listen() and restores the socket bound but not listening.
@@ -175,14 +182,16 @@ static void record(void)
     }
   }
   closedir(d);
-  int ne = 0, np = 0, nl = 0;
+  pair_epolls();
+  int ne = 0, np = 0, nl = 0, nep = 0;
   for (int fd = 0; fd < MAXFD; fd++) {
     if (recs[fd].kind == EVENTFD) ne++;
     if (recs[fd].kind == PIPE) np++;
     if (recs[fd].kind == LISTEN) nl++;
+    if (recs[fd].kind == EPOLL) nep++;
   }
-  logf_("pid %d precheckpoint: %d eventfds, %d pipe ends, %d listening sockets, %d epoll watches\n", getpid(), ne,
-        np, nl, nwatches);
+  logf_("pid %d precheckpoint: %d eventfds, %d pipe ends, %d listening sockets, %d epolls, %d epoll watches\n",
+        getpid(), ne, np, nl, nep, nwatches);
   if (past > 0 || lostwatches > 0)
     logf_("pid %d precheckpoint: NOT KEPT: %d eventfds, pipes, epolls or sockets past fd %d, %d epoll watches past %d\n",
           getpid(), past, MAXFD, lostwatches, MAXWATCH);
@@ -231,6 +240,30 @@ static void record_epoll(int epfd)
 static long raw_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev)
 {
   return fdkeep_raw4(SYS_epoll_ctl, epfd, op, fd, (long)ev);
+}
+
+// Which epoll fds are duplicates of one another: a watch added through one is seen through the others, so
+// they must come back as duplicates. A probe watch tells, where kcmp may be denied by seccomp: adding the
+// same fd again through a duplicate fails with EEXIST. The probe never fires and is taken out again.
+static void pair_epolls(void)
+{
+  int probe = (int)fdkeep_raw4(SYS_eventfd2, 0, EFD_CLOEXEC, 0, 0);
+  if (probe < 0) {
+    logf_("pid %d precheckpoint: no probe to pair epolls: %d\n", getpid(), probe);
+    return;
+  }
+  for (int a = 0; a < MAXFD; a++) {
+    struct epoll_event ev = {.events = 0};
+    if (recs[a].kind != EPOLL || recs[a].first != a || raw_epoll_ctl(a, EPOLL_CTL_ADD, probe, &ev) != 0) continue;
+    for (int b = a + 1; b < MAXFD; b++) {
+      if (recs[b].kind != EPOLL || recs[b].first != b) continue;
+      long added = raw_epoll_ctl(b, EPOLL_CTL_ADD, probe, &ev);
+      if (added == -EEXIST) recs[b].first = a;
+      else if (added == 0) raw_epoll_ctl(b, EPOLL_CTL_DEL, probe, &ev);
+    }
+    raw_epoll_ctl(a, EPOLL_CTL_DEL, probe, &ev);
+  }
+  close(probe);
 }
 
 static void rewatch(void)
@@ -282,6 +315,7 @@ static int same_kind(int fd, enum kind kind)
   if (n <= 0) return 0;
   target[n] = 0;
   if (kind == EVENTFD) return strcmp(target, "anon_inode:[eventfd]") == 0;
+  if (kind == EPOLL) return strcmp(target, "anon_inode:[eventpoll]") == 0;
   return strncmp(target, "pipe:", 5) == 0;
 }
 
@@ -313,9 +347,41 @@ static int relisten(int fd, const struct rec *r)
   return 0;
 }
 
+// Make the epolls DMTCP did not restore, empty: rewatch() fills them. Returns how many fds were placed.
+static int remake_epolls(void)
+{
+  int made = 0;
+  for (int fd = 0; fd < MAXFD; fd++) {
+    if (recs[fd].kind != EPOLL || recs[fd].first != fd) continue;
+    int src = -1; // a duplicate DMTCP did restore
+    for (int g = fd; g < MAXFD && src < 0; g++)
+      if (recs[g].kind == EPOLL && recs[g].first == fd && same_kind(g, EPOLL)) src = g;
+    int fresh = -1;
+    for (int g = fd; g < MAXFD; g++) {
+      if (recs[g].kind != EPOLL || recs[g].first != fd || same_kind(g, EPOLL)) continue;
+      if (fcntl(g, F_GETFD) != -1) {
+        logf_("  fd %d was an epoll and is something else now: FAILED\n", g);
+        continue;
+      }
+      if (src < 0) {
+        long e = fdkeep_raw4(SYS_epoll_create1, EPOLL_CLOEXEC, 0, 0, 0);
+        src = fresh = e < 0 ? -1 : high((int)e);
+      }
+      if (src < 0) {
+        logf_("  fd %d: no new epoll: FAILED\n", g);
+        break;
+      }
+      place(src, g, &recs[g]);
+      made++;
+    }
+    if (fresh >= 0) close(fresh);
+  }
+  return made;
+}
+
 static void recreate(void)
 {
-  int made = 0, kept = 0;
+  int made = remake_epolls(), kept = 0;
   // A pipe is redone whole when either end is missing or not a pipe.
   for (int fd = 0; fd < MAXFD; fd++) {
     struct rec *r = &recs[fd];
@@ -328,7 +394,7 @@ static void recreate(void)
   }
   for (int fd = 0; fd < MAXFD; fd++) {
     struct rec *r = &recs[fd];
-    if (r->kind == NONE) continue;
+    if (r->kind == NONE || r->kind == EPOLL) continue;
     if (r->kind == LISTEN) {
       int on = 0;
       socklen_t len = sizeof on;
@@ -497,7 +563,7 @@ DmtcpPluginDescriptor_t fdkeep_plugin = {
   "fdkeep",
   "warmctl",
   "",
-  "Keep what DMTCP loses: CUDA's eventfds and pipes, thread names, listening sockets, epoll watches",
+  "Keep what DMTCP loses: CUDA's eventfds and pipes, thread names, listening sockets, epolls and their watches",
   hook
 };
 

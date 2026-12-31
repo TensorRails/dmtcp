@@ -1,3 +1,18 @@
+# v5.0.0-warmctl.4
+
+fdkeep restores epolls that DMTCP never saw.
+
+- cuInterpose 0.4 watches its handle tickets with an epoll it creates by a raw
+  system call. DMTCP dropped it on restart, and cuInterpose shut its control
+  socket down ("ticket reap failed ... Bad file descriptor"), so a multi-GPU
+  engine did not come back. fdkeep now records every epoll and makes the missing
+  ones again, with their watches.
+- Descriptors that are duplicates of one epoll come back as duplicates: a watch
+  added through one is seen through the others.
+
+Checkpoint images are unchanged, but libdmtcp_fdkeep.so is not: restart an
+image with the release that made it.
+
 # v5.0.0-warmctl.3
 
 fork() no longer hangs or aborts when the application's `pthread_atfork`
