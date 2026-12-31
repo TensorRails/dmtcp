@@ -203,7 +203,7 @@ def main():
         assert 'FDKEEP_VERIFIED' in text, text[-6000:]
         for f in case.glob('ckpt_*.dmtcp'):
             f.unlink()
-        print('fdkeep: PASS (eventfd, pipe bytes, Unix listener, epoll watch)', flush=True)
+        print('fdkeep: PASS (eventfd, pipe bytes, Unix listener, epoll watch, untracked epolls)', flush=True)
 
 
 if __name__ == '__main__':

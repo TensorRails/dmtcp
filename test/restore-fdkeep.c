@@ -27,6 +27,14 @@ int main(void)
   int ep = epoll_create1(EPOLL_CLOEXEC);
   struct epoll_event watch = {.events = EPOLLIN, .data.u64 = 0xfeed1234};
   CHECK(ep >= 0 && RAW(epoll_ctl, ep, EPOLL_CTL_ADD, pipes[0], &watch) == 0);
+  /* cuInterpose 0.4: an epoll of its own raw syscall, held through two descriptors,
+   * and another epoll that must not be taken for a duplicate of it. */
+  int hidden = RAW(epoll_create1, EPOLL_CLOEXEC, 0, 0, 0);
+  int twin = RAW(fcntl, hidden, F_DUPFD_CLOEXEC, 3, 0);
+  int other = RAW(epoll_create1, 0, 0, 0, 0);
+  struct epoll_event kept = {.events = EPOLLIN, .data.u64 = 0xbeef};
+  CHECK(hidden >= 0 && twin >= 0 && other >= 0);
+  CHECK(RAW(epoll_ctl, hidden, EPOLL_CTL_ADD, event, &kept) == 0);
   struct sockaddr_un addr = {.sun_family = AF_UNIX};
   char path[] = "/tmp/dmtcp-fdkeep-XXXXXX";
   int tmp = mkstemp(path);
@@ -39,6 +47,16 @@ int main(void)
   int result = dmtcp_checkpoint();
   if (result == DMTCP_AFTER_CHECKPOINT) return 0;
   CHECK(result == DMTCP_AFTER_RESTART);
+  struct epoll_event seen;
+  CHECK(epoll_wait(twin, &seen, 1, 1000) == 1 && seen.data.u64 == kept.data.u64);
+  CHECK(epoll_wait(other, &seen, 1, 0) == 0);
+  CHECK(fcntl(hidden, F_GETFD) == FD_CLOEXEC && fcntl(twin, F_GETFD) == FD_CLOEXEC && fcntl(other, F_GETFD) == 0);
+  /* Still one epoll: what is added through one descriptor is seen through the other. */
+  int later = RAW(eventfd2, 1, EFD_CLOEXEC, 0, 0);
+  struct epoll_event added = {.events = EPOLLIN, .data.u64 = 0xcafe};
+  CHECK(later >= 0 && RAW(epoll_ctl, hidden, EPOLL_CTL_DEL, event, &kept) == 0);
+  CHECK(RAW(epoll_ctl, hidden, EPOLL_CTL_ADD, later, &added) == 0);
+  CHECK(epoll_wait(twin, &seen, 1, 1000) == 1 && seen.data.u64 == added.data.u64);
   uint64_t counter = 0;
   CHECK(RAW(read, event, &counter, sizeof(counter), 0) == sizeof(counter) && counter == 7);
   struct epoll_event ready;
