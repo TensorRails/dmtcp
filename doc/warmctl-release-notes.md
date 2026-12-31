@@ -7,8 +7,15 @@ fdkeep restores epolls that DMTCP never saw.
   socket down ("ticket reap failed ... Bad file descriptor"), so a multi-GPU
   engine did not come back. fdkeep now records every epoll and makes the missing
   ones again, with their watches.
+- The same happened to the epoll of a Go runtime inside the engine: vLLM v0.36.0
+  ships one in its mooncake package, and the restarted engine aborted
+  ("epollwait on fd 17 failed with 9"), without cuInterpose too.
 - Descriptors that are duplicates of one epoll come back as duplicates: a watch
   added through one is seen through the others.
+
+Checked with Qwen3-0.6B: vLLM v0.36.0 on 1x RTX PRO 6000 restarts in 3 of 3 runs
+(warmctl.2 and warmctl.3 fail in 2 of 2 each); 4 of 8 B200 under cuInterpose
+0.4.1 restart on the same and on other GPUs.
 
 Checkpoint images are unchanged, but libdmtcp_fdkeep.so is not: restart an
 image with the release that made it.
